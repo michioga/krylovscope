@@ -1,0 +1,25 @@
+[package]
+name = "krylovscope"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+description = "GPU-resident Krylov spectral endpoint estimation for large symmetric operators"
+license = "MIT"
+readme = "README.md"
+documentation = "https://docs.rs/krylovscope"
+keywords = ["krylov", "lanczos", "eigenvalue", "gpu", "cuda"]
+categories = ["algorithms", "mathematics", "science"]
+exclude = ["PUBLIC_RELEASE_CHECKLIST.md", "verify_publish.ps1"]
+
+[features]
+default = []
+cuda = ["dep:bytemuck", "dep:cubecl", "cubecl/cuda"]
+
+[dependencies]
+bytemuck = { version = "=1.25.0", optional = true }
+cubecl = { version = "=0.10.0", optional = true }
+
+[[example]]
+name = "cuda_csr"
+path = "examples/cuda_csr.rs"
+required-features = ["cuda"]
