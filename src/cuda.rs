@@ -1,3 +1,10 @@
+#![allow(
+    clippy::eq_op,
+    clippy::erasing_op,
+    clippy::identity_op,
+    clippy::len_without_is_empty
+)]
+
 //! CUDA RobustF64Q resident Lanczos core.
 //!
 //! Extracted from the validated E.37/E.38 path and intentionally stripped of
@@ -15,6 +22,13 @@ const WG: u32 = 256;
 const WG_USIZE: usize = 256;
 const GROUPS_PER_ROW: usize = 16;
 const MAX_BASIS: usize = 32;
+
+/// The Krylov residual fell below the relative breakdown threshold.
+pub const EVENT_BREAKDOWN: i32 = 0;
+/// A non-finite Lanczos alpha coefficient was detected.
+pub const EVENT_NONFINITE_ALPHA: i32 = -1;
+/// A non-finite Lanczos beta coefficient was detected.
+pub const EVENT_NONFINITE_BETA: i32 = -2;
 
 #[derive(Clone)]
 struct Vec64 {
@@ -45,6 +59,7 @@ impl RobustStats {
             + self.gram_partial_dispatches
             + self.gram_finish_dispatches
             + self.vector_dispatches
+            + self.control_dispatches
     }
 }
 
@@ -585,9 +600,11 @@ fn finalize_beta_normalize_f64(
                     active_next[0usize] = 0.0_f64;
                 }
             } else {
-                // Preserve the established f32-runtime breakdown semantics while
-                // moving only q-state arithmetic/storage to f64.
-                let tol = 256.0_f64 * 1.1920928955078125e-7_f64 * (aa + bpa + 1.0_f64);
+                // Basis storage is f32, so retain an f32-relative breakdown
+                // threshold.  Do not add an absolute floor: scaling A must scale
+                // alpha, beta and the threshold by the same factor.
+                let scale = if aa > bpa { aa } else { bpa };
+                let tol = 256.0_f64 * 1.1920928955078125e-7_f64 * scale;
                 if beta <= tol {
                     q_next[i] = 0.0_f64;
                     if i < 1usize {
@@ -624,6 +641,12 @@ fn project_free_mask_f64(mask: &mut Array<u32>, x: &mut Array<f64>) {
     }
 }
 
+/// Matrix-free operator whose input and output vectors remain resident as `f64`.
+///
+/// `apply` must enqueue a complete overwrite of every element of `y` with
+/// `A * x` on the supplied client. Implementations must not rely on `y` being
+/// zero-initialized or retaining a value from a previous call. The operator
+/// dimension must be nonzero and fit in the CUDA kernel's `u32` index space.
 pub trait ResidentF64Operator<R: Runtime> {
     fn len(&self) -> usize;
     fn apply(&mut self, client: &ComputeClient<R>, x: &Handle, y: &Handle);
@@ -676,20 +699,54 @@ pub struct CsrF32Operator<R: Runtime> {
     nnz: usize,
     _runtime: core::marker::PhantomData<R>,
 }
+
+fn validate_csr_f32(row_ptr: &[u32], col_idx: &[u32], values: &[f32]) -> Result<usize, String> {
+    if row_ptr.len() < 2 {
+        return Err("krylovscope: CSR row_ptr too short".into());
+    }
+    if row_ptr[0] != 0 {
+        return Err("krylovscope: CSR row_ptr[0] must be zero".into());
+    }
+    let n = row_ptr.len() - 1;
+    if n > u32::MAX as usize {
+        return Err("krylovscope: CSR dimension exceeds u32".into());
+    }
+    if col_idx.len() != values.len() || row_ptr[n] as usize != values.len() {
+        return Err("krylovscope: CSR structure mismatch".into());
+    }
+    for row in 0..n {
+        let begin = row_ptr[row] as usize;
+        let end = row_ptr[row + 1] as usize;
+        if begin > end || end > values.len() {
+            return Err(format!("krylovscope: CSR bad row range at {row}"));
+        }
+        for k in begin..end {
+            if col_idx[k] as usize >= n {
+                return Err(format!("krylovscope: CSR column out of range at row {row}"));
+            }
+            if !values[k].is_finite() {
+                return Err(format!(
+                    "krylovscope: CSR nonfinite value at row {row}, entry {k}"
+                ));
+            }
+        }
+    }
+    Ok(n)
+}
+
 impl<R: Runtime> CsrF32Operator<R> {
+    /// Validate CSR memory safety invariants and upload the matrix.
+    ///
+    /// This constructor permits unsorted columns and duplicate entries because
+    /// both are valid for the multiplication kernel. Use `SparseSession` when
+    /// structural sorting, diagonal completeness, or symmetry must be checked.
     pub fn new(
         client: &ComputeClient<R>,
         row_ptr: &[u32],
         col_idx: &[u32],
         values: &[f32],
     ) -> Result<Self, String> {
-        if row_ptr.len() < 2 {
-            return Err("krylovscope: CSR row_ptr too short".into());
-        }
-        let n = row_ptr.len() - 1;
-        if col_idx.len() != values.len() || row_ptr[n] as usize != values.len() {
-            return Err("krylovscope: CSR structure mismatch".into());
-        }
+        let n = validate_csr_f32(row_ptr, col_idx, values)?;
         Ok(Self {
             row_ptr: client.create_from_slice(bytemuck::cast_slice(row_ptr)),
             col_idx: client.create_from_slice(bytemuck::cast_slice(col_idx)),
@@ -740,11 +797,39 @@ pub struct RobustRunner<R: Runtime, O: ResidentF64Operator<R>> {
 }
 
 impl<R: Runtime, O: ResidentF64Operator<R>> RobustRunner<R, O> {
+    /// Construct a runner and panic when its dimensions cannot be represented.
+    ///
+    /// New code should prefer [`Self::try_new`]. This method is retained for
+    /// source compatibility with the initial low-level API.
     pub fn new(device: &R::Device, operator: O, max_steps: usize) -> Self {
-        let client = R::client(device);
+        Self::try_new(device, operator, max_steps).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// Construct a runner after validating dimensions and allocation sizes.
+    pub fn try_new(device: &R::Device, operator: O, max_steps: usize) -> Result<Self, String> {
         let n = operator.len();
-        let basis = client.empty(max_steps * n * core::mem::size_of::<f32>());
-        let partials = client.empty(max_steps * GROUPS_PER_ROW * core::mem::size_of::<f64>());
+        if n == 0 {
+            return Err("krylovscope: operator dimension must be nonzero".into());
+        }
+        if n > u32::MAX as usize {
+            return Err("krylovscope: operator dimension exceeds u32 index space".into());
+        }
+        if max_steps == 0 || max_steps > MAX_BASIS {
+            return Err(format!(
+                "krylovscope: max_steps must be in 1..={MAX_BASIS}, got {max_steps}"
+            ));
+        }
+        let basis_bytes = max_steps
+            .checked_mul(n)
+            .and_then(|x| x.checked_mul(core::mem::size_of::<f32>()))
+            .ok_or("krylovscope: basis allocation size overflow")?;
+        let partial_bytes = max_steps
+            .checked_mul(GROUPS_PER_ROW)
+            .and_then(|x| x.checked_mul(core::mem::size_of::<f64>()))
+            .ok_or("krylovscope: Gram partial allocation size overflow")?;
+        let client = R::client(device);
+        let basis = client.empty(basis_bytes);
+        let partials = client.empty(partial_bytes);
         let mut lengths = Vec::new();
         let mut k = n;
         while k > 1 {
@@ -758,7 +843,7 @@ impl<R: Runtime, O: ResidentF64Operator<R>> RobustRunner<R, O> {
             .iter()
             .map(|&len| client.empty(len * core::mem::size_of::<f64>()))
             .collect();
-        Self {
+        Ok(Self {
             client,
             operator,
             basis,
@@ -769,7 +854,7 @@ impl<R: Runtime, O: ResidentF64Operator<R>> RobustRunner<R, O> {
             max_steps,
             free_mask: None,
             stats: RobustStats::default(),
-        }
+        })
     }
     fn launch_1d(&self, len: usize) -> CubeCount {
         CubeCount::Static((len as u32).div_ceil(WG), 1, 1)
@@ -898,24 +983,7 @@ impl<R: Runtime, O: ResidentF64Operator<R>> RobustRunner<R, O> {
     }
 
     pub fn run(&mut self, requested: usize, seed: u64) -> Result<Pass64, String> {
-        let mut start = deterministic_unit_vector(self.n, seed);
-        if let Some((mask, _)) = &self.free_mask {
-            let mut n2 = 0.0f64;
-            for i in 0..self.n {
-                if mask[i] == 0 {
-                    start[i] = 0.0;
-                } else {
-                    n2 += start[i] * start[i];
-                }
-            }
-            if !(n2 > 0.0 && n2.is_finite()) {
-                return Err("krylovscope: free-DOF start vector has zero/non-finite norm".into());
-            }
-            let inv = 1.0 / n2.sqrt();
-            for x in &mut start {
-                *x *= inv;
-            }
-        }
+        let start = deterministic_unit_vector(self.n, seed);
         self.run_from_start(requested, &start)
     }
 
@@ -945,13 +1013,43 @@ impl<R: Runtime, O: ResidentF64Operator<R>> RobustRunner<R, O> {
         if start.iter().any(|x| !x.is_finite()) {
             return Err("krylovscope: start vector contains non-finite values".into());
         }
-        let n2: f64 = start.iter().map(|x| x * x).sum();
-        if !(n2 > 0.0 && n2.is_finite()) {
-            return Err("krylovscope: start vector has zero/non-finite norm".into());
+        let mut normalized_start = start.to_vec();
+        if let Some((mask, _)) = &self.free_mask {
+            for (x, &active) in normalized_start.iter_mut().zip(mask) {
+                if active == 0 {
+                    *x = 0.0;
+                }
+            }
+        }
+        let scale = normalized_start
+            .iter()
+            .map(|x| x.abs())
+            .fold(0.0_f64, f64::max);
+        if scale == 0.0 {
+            let message = if self.free_mask.is_some() {
+                "krylovscope: start vector has zero norm in the free-DOF subspace"
+            } else {
+                "krylovscope: start vector has zero norm"
+            };
+            return Err(message.into());
+        }
+        let scaled_norm_sq: f64 = normalized_start
+            .iter()
+            .map(|x| {
+                let y = *x / scale;
+                y * y
+            })
+            .sum();
+        if !(scaled_norm_sq > 0.0 && scaled_norm_sq.is_finite()) {
+            return Err("krylovscope: start vector normalization failed".into());
+        }
+        let inv_scaled_norm = scaled_norm_sq.sqrt().recip();
+        for x in &mut normalized_start {
+            *x = (*x / scale) * inv_scaled_norm;
         }
         self.reset_stats();
         let steps = requested.min(self.n);
-        let mut q = self.vec_from(start);
+        let mut q = self.vec_from(&normalized_start);
         let mut q_prev = self.zeros();
         let mut q_next = self.zeros();
         let mut z = self.zeros();
@@ -1060,7 +1158,10 @@ impl<R: Runtime, O: ResidentF64Operator<R>> RobustRunner<R, O> {
         let first = status.iter().position(|&v| v != 1.0_f64);
         let actual = first.map(|j| j + 1).unwrap_or(steps);
         let event = first.map(|j| status[j] as i32);
-        let nonfinite = matches!(event, Some(-1) | Some(-2));
+        let nonfinite = matches!(
+            event,
+            Some(EVENT_NONFINITE_ALPHA) | Some(EVENT_NONFINITE_BETA)
+        );
         if nonfinite || actual == 0 {
             return Ok(Pass64 {
                 ritz: None,
@@ -1089,6 +1190,39 @@ impl<R: Runtime, O: ResidentF64Operator<R>> RobustRunner<R, O> {
 pub struct Pass64 {
     pub ritz: Option<RitzBounds>,
     pub steps: usize,
+    /// `None` after all requested steps, otherwise one of the public `EVENT_*`
+    /// constants in this module.
     pub event: Option<i32>,
     pub stats: RobustStats,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csr_validation_rejects_bad_row_ranges() {
+        let error = validate_csr_f32(&[0, 2, 1], &[0], &[1.0]).unwrap_err();
+        assert!(error.contains("bad row range"));
+    }
+
+    #[test]
+    fn csr_validation_rejects_out_of_range_columns() {
+        let error = validate_csr_f32(&[0, 1], &[1], &[1.0]).unwrap_err();
+        assert!(error.contains("column out of range"));
+    }
+
+    #[test]
+    fn total_dispatches_includes_control_dispatches() {
+        let stats = RobustStats {
+            scalar_reduction_dispatches: 2,
+            basis_store_dispatches: 3,
+            gram_partial_dispatches: 5,
+            gram_finish_dispatches: 7,
+            vector_dispatches: 11,
+            control_dispatches: 13,
+            ..RobustStats::default()
+        };
+        assert_eq!(stats.total_dispatches(), 41);
+    }
 }

@@ -23,7 +23,10 @@ pub mod session;
 pub mod sparse;
 
 #[cfg(feature = "cuda")]
-pub use cuda::{CsrF32Operator, DiagonalF32Operator, Pass64, ResidentF64Operator, RobustStats};
+pub use cuda::{
+    CsrF32Operator, DiagonalF32Operator, Pass64, ResidentF64Operator, RobustStats, EVENT_BREAKDOWN,
+    EVENT_NONFINITE_ALPHA, EVENT_NONFINITE_BETA,
+};
 #[cfg(feature = "cuda")]
 pub use estimator::{
     EnsembleEstimate, Estimate, EstimatorConfig, PreparationReport, SpectralEstimator, MAX_STEPS,

@@ -1,3 +1,5 @@
+#![allow(clippy::assign_op_pattern)]
+
 //! Built-in sparse operators and validation for RobustF64Q.
 //!
 //! Host storage is borrowed only during validation/upload.  The returned CUDA
@@ -31,6 +33,8 @@ pub struct ValidationPolicy {
     pub require_sorted_columns: bool,
     pub require_diagonal: bool,
     pub require_symmetric: bool,
+    /// Relative tolerance used for each `(i, j)` / `(j, i)` pair.
+    /// Must be finite and nonnegative when symmetry validation is enabled.
     pub symmetry_tol: f64,
 }
 impl Default for ValidationPolicy {
@@ -78,7 +82,7 @@ fn check_symmetry(n: usize, entries: &[(usize, usize, f32)], tol: f64) -> Result
         };
         let d = (v as f64 - vt as f64).abs();
         worst = worst.max(d);
-        let scale = 1.0_f64.max((v as f64).abs()).max((vt as f64).abs());
+        let scale = (v as f64).abs().max((vt as f64).abs());
         if d > tol * scale {
             return Err(format!(
                 "krylovscope: symmetry mismatch at ({r},{c}): abs={d:.3e}"
@@ -92,6 +96,12 @@ pub fn validate_host_operator(
     op: HostSparseOperator<'_>,
     policy: ValidationPolicy,
 ) -> Result<ValidationReport, String> {
+    if policy.require_symmetric && (!policy.symmetry_tol.is_finite() || policy.symmetry_tol < 0.0) {
+        return Err(format!(
+            "krylovscope: symmetry_tol must be finite and nonnegative, got {}",
+            policy.symmetry_tol
+        ));
+    }
     match op {
         HostSparseOperator::CsrF32 {
             row_ptr,
@@ -384,4 +394,64 @@ pub fn validate_and_upload<R: Runtime>(
         )),
     };
     Ok((uploaded, report))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn asymmetric_csr<'a>(
+        row_ptr: &'a [u32],
+        col_idx: &'a [u32],
+        values: &'a [f32],
+    ) -> HostSparseOperator<'a> {
+        HostSparseOperator::CsrF32 {
+            row_ptr,
+            col_idx,
+            values,
+        }
+    }
+
+    #[test]
+    fn nonfinite_symmetry_tolerance_is_rejected() {
+        let row_ptr = [0, 2, 4];
+        let col_idx = [0, 1, 0, 1];
+        let values = [1.0, 2.0, 3.0, 1.0];
+        for tol in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let policy = ValidationPolicy {
+                symmetry_tol: tol,
+                ..ValidationPolicy::default()
+            };
+            let error = validate_host_operator(asymmetric_csr(&row_ptr, &col_idx, &values), policy)
+                .unwrap_err();
+            assert!(error.contains("symmetry_tol"));
+        }
+    }
+
+    #[test]
+    fn negative_symmetry_tolerance_is_rejected() {
+        let row_ptr = [0, 2, 4];
+        let col_idx = [0, 1, 0, 1];
+        let values = [1.0, 2.0, 3.0, 1.0];
+        let policy = ValidationPolicy {
+            symmetry_tol: -1.0,
+            ..ValidationPolicy::default()
+        };
+        let error = validate_host_operator(asymmetric_csr(&row_ptr, &col_idx, &values), policy)
+            .unwrap_err();
+        assert!(error.contains("symmetry_tol"));
+    }
+
+    #[test]
+    fn symmetry_tolerance_is_relative_at_small_scale() {
+        let row_ptr = [0, 2, 4];
+        let col_idx = [0, 1, 0, 1];
+        let values = [1.0e-8, 2.0e-8, 3.0e-8, 1.0e-8];
+        let error = validate_host_operator(
+            asymmetric_csr(&row_ptr, &col_idx, &values),
+            ValidationPolicy::default(),
+        )
+        .unwrap_err();
+        assert!(error.contains("symmetry mismatch"));
+    }
 }

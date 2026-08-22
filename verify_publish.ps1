@@ -7,7 +7,13 @@ cargo fmt
 cargo fmt --check
 cargo test --release
 cargo check --release --all-targets
-cargo test --release --features cuda
+try {
+    $env:KRYLOVSCOPE_RUN_CUDA_TESTS = "1"
+    cargo test --release --features cuda
+}
+finally {
+    Remove-Item Env:KRYLOVSCOPE_RUN_CUDA_TESTS -ErrorAction SilentlyContinue
+}
 cargo check --release --all-targets --features cuda
 cargo doc --release --no-deps --features cuda
 cargo package --list

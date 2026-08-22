@@ -13,4 +13,8 @@ Initial public release candidate.
 - Optional free-DOF masking for constrained systems.
 - Explicit `prepare()` / `estimate_prepared()` execution contract.
 - Multi-seed ensemble diagnostics.
+- Stable normalization and free-DOF projection for caller-provided starts.
+- Scale-relative breakdown detection and scaled tridiagonal eigenvalue extraction.
+- Hardened CSR and symmetry-policy validation.
+- Optional CUDA runtime regression tests and a Japanese usage guide.
 - MIT license.

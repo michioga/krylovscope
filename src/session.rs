@@ -1,7 +1,9 @@
 //! High-level sparse-matrix session for application integration.
 
 use crate::{
-    estimator::{Estimate, EstimatorConfig, PreparationReport, SpectralEstimator},
+    estimator::{
+        EnsembleEstimate, Estimate, EstimatorConfig, PreparationReport, SpectralEstimator,
+    },
     sparse::{
         validate_and_upload, HostSparseOperator, UploadedResidentOperator, ValidationPolicy,
         ValidationReport,
@@ -46,18 +48,10 @@ pub enum SparseView<'a> {
         values: &'a [f64],
     },
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct SparseSessionConfig {
     pub estimator: EstimatorConfig,
     pub validation: ValidationPolicy,
-}
-impl Default for SparseSessionConfig {
-    fn default() -> Self {
-        Self {
-            estimator: EstimatorConfig::default(),
-            validation: ValidationPolicy::default(),
-        }
-    }
 }
 #[derive(Clone, Debug)]
 pub struct SparseSessionReport {
@@ -248,6 +242,12 @@ impl<R: Runtime> SparseSession<R> {
     }
     pub fn estimate_prepared(&mut self, seed: u64) -> Result<Estimate, String> {
         self.estimator.estimate_prepared(seed)
+    }
+    pub fn estimate_ensemble_prepared(
+        &mut self,
+        seeds: &[u64],
+    ) -> Result<EnsembleEstimate, String> {
+        self.estimator.estimate_ensemble_prepared(seeds)
     }
     pub fn report(&self) -> &SparseSessionReport {
         &self.report

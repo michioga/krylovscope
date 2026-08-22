@@ -7,6 +7,7 @@ description = "GPU-resident Krylov spectral endpoint estimation for large symmet
 license = "MIT"
 readme = "README.md"
 documentation = "https://docs.rs/krylovscope"
+repository = "https://github.com/michioga/krylovscope"
 keywords = ["krylov", "lanczos", "eigenvalue", "gpu", "cuda"]
 categories = ["algorithms", "mathematics", "science"]
 exclude = ["PUBLIC_RELEASE_CHECKLIST.md", "verify_publish.ps1"]

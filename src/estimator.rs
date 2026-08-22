@@ -34,6 +34,9 @@ impl EstimatorConfig {
 pub struct Estimate {
     pub bounds: Option<RitzBounds>,
     pub steps: usize,
+    /// `None` after all requested steps, otherwise one of
+    /// `cuda::EVENT_BREAKDOWN`, `cuda::EVENT_NONFINITE_ALPHA`, or
+    /// `cuda::EVENT_NONFINITE_BETA`.
     pub event: Option<i32>,
     pub stats: RobustStats,
     pub elapsed_ms: f64,
@@ -52,6 +55,12 @@ impl Estimate {
     }
     pub fn condition_estimate(&self) -> Option<f64> {
         self.bounds.and_then(|b| b.condition_estimate())
+    }
+    pub fn completed_requested_steps(&self) -> bool {
+        self.event.is_none()
+    }
+    pub fn converged_by_breakdown(&self) -> bool {
+        self.event == Some(crate::cuda::EVENT_BREAKDOWN)
     }
 }
 
@@ -87,7 +96,7 @@ pub struct SpectralEstimator<R: Runtime, O: ResidentF64Operator<R>> {
 impl<R: Runtime, O: ResidentF64Operator<R>> SpectralEstimator<R, O> {
     pub fn new(device: &R::Device, operator: O, config: EstimatorConfig) -> Result<Self, String> {
         let config = config.validate()?;
-        let runner = RobustRunner::new(device, operator, config.steps);
+        let runner = RobustRunner::try_new(device, operator, config.steps)?;
         Ok(Self {
             runner,
             config,
@@ -114,7 +123,7 @@ impl<R: Runtime, O: ResidentF64Operator<R>> SpectralEstimator<R, O> {
         if !free_mask.iter().any(|&x| x != 0) {
             return Err("krylovscope: free-mask contains no active DOF".into());
         }
-        let mut runner = RobustRunner::new(device, operator, config.steps);
+        let mut runner = RobustRunner::try_new(device, operator, config.steps)?;
         runner.set_free_mask(&free_mask)?;
         Ok(Self {
             runner,

@@ -8,6 +8,8 @@ or solving a dense eigensystem.
 
 Version 0.1.0 provides the validated CUDA path.
 
+日本語の導入・運用・診断手順は [GUIDE.ja.md](GUIDE.ja.md) を参照してください。
+
 ## CUDA algorithm
 
 - resident `q / q_prev / q_next / z`: `f64`
@@ -16,6 +18,7 @@ Version 0.1.0 provides the validated CUDA path.
 - tile-2 mixed Gram: `f32 basis × f64 vector -> f64`
 - one-pass CGS reorthogonalization
 - device-side breakdown/non-finite latch
+- scale-relative breakdown detection and scaled tridiagonal extraction
 - zero scalar readbacks during recurrence
 - one packed coefficient readback at the end
 - optional free-DOF mask for constrained systems
@@ -78,6 +81,8 @@ Applications can implement `ResidentF64Operator<R>` and use
 `SpectralEstimator<R, O>` directly. The application operator launches resident
 `y = A*x`; Krylov vectors, basis storage, reductions, preparation,
 reorthogonalization, and final Ritz extraction remain owned by `krylovscope`.
+`apply()` must overwrite every element of `y`; the output buffer is not promised
+to be zero-initialized.
 
 For constrained FEM, construct the estimator with
 `SpectralEstimator::new_masked`. A nonzero mask entry denotes a free DOF. The
@@ -98,12 +103,16 @@ cost. Production callers should normally call `prepare(seed)` once, then use
 - The operator is expected to represent a symmetric problem; sparse sessions can
   validate structure/symmetry before upload.
 - Ritz endpoints are finite-step estimates, not certified spectral enclosures.
+- Basis storage is `f32` and reorthogonalization is one-pass CGS; difficult
+  clustered spectra should be checked with multiple seeds and residual diagnostics.
 
 ## Validation
 
 The release line has been validated against CPU references, deterministic
 breakdown/non-finite tests, CSR/PDSM operator paths, prepared/reuse semantics,
 free-DOF masking, and a production-size matrix-free Tet10 structural operator.
+Scale-invariance, arbitrary start normalization, masked starts, CSR safety
+validation, and symmetry-policy edge cases are covered by regression tests.
 
 The final E.38E integration gate used 121,072 nodes, 78,004 Tet10 elements,
 363,216 DOF, and 5,151 constrained DOF. The external-crate integration,

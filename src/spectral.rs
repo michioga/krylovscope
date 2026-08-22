@@ -1,3 +1,5 @@
+#![cfg_attr(not(feature = "cuda"), allow(dead_code))]
+
 /// Extremal Ritz estimates from a finite Lanczos/Krylov projection.
 ///
 /// Despite the historical `Bounds` name, `lambda_min` and `lambda_max` are not
@@ -26,6 +28,7 @@ impl RitzBounds {
     }
 }
 
+#[cfg(test)]
 pub(crate) trait SymmetricOperator {
     fn dim(&self) -> usize;
     fn apply(&mut self, x: &[f64], y: &mut [f64]);
@@ -43,6 +46,7 @@ fn norm2(x: &[f64]) -> f64 {
 }
 
 #[inline]
+#[cfg(test)]
 fn axpy(alpha: f64, x: &[f64], y: &mut [f64]) {
     debug_assert_eq!(x.len(), y.len());
     for (yi, &xi) in y.iter_mut().zip(x) {
@@ -132,10 +136,23 @@ pub(crate) fn tridiag_eigenvalue(diag: &[f64], off: &[f64], index: usize) -> f64
     if diag.len() == 1 {
         return diag[0];
     }
-    let (mut lo, mut hi) = tridiag_gershgorin(diag, off);
+    // Normalize the small tridiagonal before Sturm bisection.  This avoids the
+    // implicit absolute scale floor in pivot and stopping tolerances and keeps
+    // endpoint extraction accurate for both very small and very large A.
+    let scale = diag
+        .iter()
+        .chain(off)
+        .map(|x| x.abs())
+        .fold(0.0_f64, f64::max);
+    if scale == 0.0 {
+        return 0.0;
+    }
+    let scaled_diag: Vec<f64> = diag.iter().map(|x| *x / scale).collect();
+    let scaled_off: Vec<f64> = off.iter().map(|x| *x / scale).collect();
+    let (mut lo, mut hi) = tridiag_gershgorin(&scaled_diag, &scaled_off);
     for _ in 0..128 {
         let mid = lo + 0.5 * (hi - lo);
-        let count = sturm_count_le(diag, off, mid);
+        let count = sturm_count_le(&scaled_diag, &scaled_off, mid);
         if count <= index {
             lo = mid;
         } else {
@@ -146,9 +163,10 @@ pub(crate) fn tridiag_eigenvalue(diag: &[f64], off: &[f64], index: usize) -> f64
             break;
         }
     }
-    lo + 0.5 * (hi - lo)
+    (lo + 0.5 * (hi - lo)) * scale
 }
 
+#[cfg(test)]
 fn checkpoint(alpha: &[f64], beta: &[f64], tail_beta: f64) -> RitzBounds {
     let k = alpha.len();
     debug_assert!(k > 0);
@@ -164,6 +182,7 @@ fn checkpoint(alpha: &[f64], beta: &[f64], tail_beta: f64) -> RitzBounds {
 /// One Lanczos run, reporting prefix Ritz extrema at the requested step counts.
 /// Two-pass full reorthogonalization is deliberate: this is setup diagnostics,
 /// not a hot solver path.
+#[cfg(test)]
 pub(crate) fn lanczos_ritz_checkpoints<O: SymmetricOperator>(
     op: &mut O,
     requested: &[usize],
@@ -173,7 +192,7 @@ pub(crate) fn lanczos_ritz_checkpoints<O: SymmetricOperator>(
     if n == 0 {
         return Err("spectral operator has zero dimension".into());
     }
-    if requested.is_empty() || requested.iter().any(|&k| k == 0) {
+    if requested.is_empty() || requested.contains(&0) {
         return Err("Lanczos checkpoints must be non-empty and >= 1".into());
     }
     let mut checkpoints = requested.to_vec();
@@ -226,7 +245,7 @@ pub(crate) fn lanczos_ritz_checkpoints<O: SymmetricOperator>(
             next_cp += 1;
         }
 
-        let breakdown_tol = 256.0 * f64::EPSILON * (a.abs() + beta_prev.abs() + 1.0);
+        let breakdown_tol = 256.0 * f64::EPSILON * a.abs().max(beta_prev.abs());
         if b <= breakdown_tol {
             while next_cp < checkpoints.len() {
                 out.push(checkpoint(&alpha, &beta, b));
@@ -300,5 +319,16 @@ mod tests {
         assert!(r[2].lambda_min <= r[1].lambda_min + 1.0e-12);
         assert!(r[1].lambda_max >= r[0].lambda_max - 1.0e-12);
         assert!(r[2].lambda_max >= r[1].lambda_max - 1.0e-12);
+    }
+
+    #[test]
+    fn tiny_scale_does_not_trigger_absolute_breakdown() {
+        let exact = [1.0e-12, 2.0e-12];
+        let mut op = DiagonalOperator { d: exact.to_vec() };
+        let r = lanczos_ritz_checkpoints(&mut op, &[2], 0x9876).unwrap();
+        let r = r.last().unwrap();
+        assert_eq!(r.steps, 2);
+        assert!((r.lambda_min - exact[0]).abs() < 1.0e-24);
+        assert!((r.lambda_max - exact[1]).abs() < 1.0e-24);
     }
 }
