@@ -17,4 +17,6 @@ Initial public release candidate.
 - Scale-relative breakdown detection and scaled tridiagonal eigenvalue extraction.
 - Hardened CSR and symmetry-policy validation.
 - Optional CUDA runtime regression tests and a Japanese usage guide.
+- Release verification selects an installed cudarc-compatible CUDA Toolkit when the system default is newer than CUDA 13.3 and restores the caller's environment afterward.
+- Refresh the lockfile from the yanked transitive `chacha20` 0.10.1 release to 0.10.2.
 - MIT license.

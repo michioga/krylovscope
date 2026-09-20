@@ -179,6 +179,8 @@ Remove-Item Env:KRYLOVSCOPE_RUN_CUDA_TESTS
 
 `verify_publish.ps1` は公開前検証としてCUDA実機テストを有効にします。
 
+CubeCL 0.10.0が利用するcudarc 0.19.9は、CUDA Toolkit 11.4から13.3までの所定のリリースを認識します。`nvcc` の既定版が13.4以降の場合、`verify_publish.ps1` は同居している対応版（新しいものを優先）を検証中だけ自動選択し、終了時に `CUDA_PATH` と `PATH` を元へ戻します。対応版が見つからない場合は、CUDA 13.3などを追加インストールするか、シェルで対応版の `CUDA_PATH` と `PATH` を設定してからCargoコマンドを実行してください。
+
 ## 12. よくある問題
 
 - `estimator is not prepared`: `estimate_prepared` の前に `prepare` を呼びます。
@@ -186,4 +188,5 @@ Remove-Item Env:KRYLOVSCOPE_RUN_CUDA_TESTS
 - `free-mask contains no active DOF`: maskに非ゼロ要素が必要です。
 - `no Ritz bounds`: `event` を確認し、作用素出力にNaN/Infがないか調べます。
 - 結果がseed依存: ensembleを使い、step数と `tail_beta` を確認します。
+- `Unsupported cuda toolkit version`: 上記の対応範囲を確認し、`verify_publish.ps1` を使うか、対応版Toolkitを明示的に選択します。
 
